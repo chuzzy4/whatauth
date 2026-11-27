@@ -1,0 +1,724 @@
+
+import makeWASocket, {
+  DisconnectReason,
+  useMultiFileAuthState,
+  Browsers
+} from '@whiskeysockets/baileys';
+
+import qrcode from 'qrcode-terminal';
+import pino from 'pino';
+
+import {
+  readFile,
+  writeFile,
+  rename
+} from 'node:fs/promises';
+
+const LOVE_EMOJI = '❤️';
+
+const AUTH_FOLDER = './baileys_auth';
+const SEEN_FILE = './seen-numbers.json';
+const CONTACTS_FILE = './saved-contacts.json';
+
+let sock = null;
+
+let savedContacts = new Set();
+let seenSenders = new Set();
+
+let lidToPn = new Map();
+let pnToLid = new Map();
+
+let contactsSyncComplete = false;
+
+const pendingMessages = new Map();
+const messagesInProgress = new Set();
+
+let saveQueue = Promise.resolve();
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let nextSaveId = 0;
+
+// -----------------------------------------
+// NORMALIZE WHATSAPP IDENTIFIERS
+// -----------------------------------------
+
+function normalizeJid(value) {
+  if (!value || typeof value !== 'string') {
+    return '';
+  }
+
+  const id = value.trim();
+
+  if (!id) return '';
+
+  if (!id.includes('@')) {
+    const digits = id.replace(/\D/g, '');
+
+    return digits.length >= 7
+      ? `${digits}@s.whatsapp.net`
+      : '';
+  }
+
+  const separator = id.lastIndexOf('@');
+
+  const user = id
+    .slice(0, separator)
+    .split(':')[0];
+
+  const server = id.slice(separator + 1);
+
+  return `${user}@${server}`;
+}
+
+// -----------------------------------------
+// LID AND PHONE NUMBER MAPPING
+// -----------------------------------------
+
+function addLidMapping(mapping) {
+  const lid = normalizeJid(mapping?.lid);
+  const pn = normalizeJid(mapping?.pn);
+
+  if (
+    !lid.endsWith('@lid') ||
+    !pn.endsWith('@s.whatsapp.net')
+  ) {
+    return;
+  }
+
+  lidToPn.set(lid, pn);
+  pnToLid.set(pn, lid);
+}
+
+function getAliases(values) {
+  const aliases = new Set();
+
+  for (const value of values) {
+    const id = normalizeJid(value);
+
+    if (!id) continue;
+
+    aliases.add(id);
+
+    if (lidToPn.has(id)) {
+      aliases.add(lidToPn.get(id));
+    }
+
+    if (pnToLid.has(id)) {
+      aliases.add(pnToLid.get(id));
+    }
+  }
+
+  return [...aliases];
+}
+
+// -----------------------------------------
+// SAVE CONTACTS
+// -----------------------------------------
+
+function addSavedContact(contact) {
+  if (!contact) return false;
+
+  const identifiers = [
+    contact.id,
+    contact.lid,
+    contact.phoneNumber
+  ];
+
+  const aliases = getAliases(identifiers);
+
+  let added = false;
+
+  for (const id of aliases) {
+    if (!savedContacts.has(id)) {
+      savedContacts.add(id);
+      added = true;
+    }
+  }
+
+  return added;
+}
+
+// -----------------------------------------
+// LOAD EXISTING DATA
+// -----------------------------------------
+
+async function loadData() {
+  try {
+    const data = JSON.parse(
+      await readFile(SEEN_FILE, 'utf8')
+    );
+
+    if (Array.isArray(data)) {
+      seenSenders = new Set(data);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+
+  try {
+    const data = JSON.parse(
+      await readFile(CONTACTS_FILE, 'utf8')
+    );
+
+    if (Array.isArray(data.contacts)) {
+      savedContacts = new Set(data.contacts);
+    }
+
+    if (Array.isArray(data.lidMappings)) {
+      for (const mapping of data.lidMappings) {
+        addLidMapping(mapping);
+      }
+    }
+
+    contactsSyncComplete =
+      data.syncComplete === true &&
+      savedContacts.size > 0;
+
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+
+  console.log('\n========== BOT DATA ==========');
+  console.log('Previously welcomed:', seenSenders.size);
+  console.log('Saved contacts loaded:', savedContacts.size);
+  console.log('Contact sync complete:', contactsSyncComplete);
+  console.log('==============================\n');
+}
+
+// -----------------------------------------
+// SAVE DATA SAFELY
+// -----------------------------------------
+
+function persistState() {
+  const seenSnapshot = [...seenSenders];
+
+  const contactsSnapshot = {
+    syncComplete: contactsSyncComplete,
+    contacts: [...savedContacts],
+    lidMappings: [...lidToPn.entries()].map(
+      ([lid, pn]) => ({ lid, pn })
+    )
+  };
+
+  saveQueue = saveQueue.catch(() => {}).then(async () => {
+    const id = ++nextSaveId;
+
+    const seenTemp =
+      `${SEEN_FILE}.${process.pid}.${id}.tmp`;
+
+    const contactsTemp =
+      `${CONTACTS_FILE}.${process.pid}.${id}.tmp`;
+
+    await writeFile(
+      seenTemp,
+      JSON.stringify(seenSnapshot, null, 2) + '\n'
+    );
+
+    await rename(seenTemp, SEEN_FILE);
+
+    await writeFile(
+      contactsTemp,
+      JSON.stringify(contactsSnapshot, null, 2) + '\n'
+    );
+
+    await rename(contactsTemp, CONTACTS_FILE);
+  });
+
+  return saveQueue;
+}
+
+// -----------------------------------------
+// IDENTIFY MESSAGE SENDER
+// -----------------------------------------
+
+function getMessageAliases(message) {
+  const key = message.key || {};
+
+  const remoteJid = normalizeJid(key.remoteJid);
+  const remoteJidAlt = normalizeJid(key.remoteJidAlt);
+  const senderPn = normalizeJid(key.senderPn);
+
+  const lid = remoteJid.endsWith('@lid')
+    ? remoteJid
+    : '';
+
+  const pn = [
+    remoteJidAlt,
+    senderPn
+  ].find(id => id.endsWith('@s.whatsapp.net'));
+
+  if (lid && pn) {
+    addLidMapping({ lid, pn });
+  }
+
+  return getAliases([
+    remoteJid,
+    remoteJidAlt,
+    senderPn
+  ]);
+}
+
+// -----------------------------------------
+// HANDLE INCOMING MESSAGE
+// -----------------------------------------
+
+async function handleIncomingMessage(message) {
+  if (message.key?.fromMe || !message.message) {
+    return;
+  }
+
+  const chatId = message.key?.remoteJid;
+
+  if (!chatId) return;
+
+  // Ignore groups, statuses and channels.
+  if (
+    chatId === 'status@broadcast' ||
+    chatId.endsWith('@g.us') ||
+    chatId.endsWith('@broadcast') ||
+    chatId.endsWith('@newsletter')
+  ) {
+    return;
+  }
+
+  const aliases = getMessageAliases(message);
+
+  if (aliases.length === 0) return;
+
+  // Do not send anything until contacts are synchronized.
+  if (!contactsSyncComplete) {
+    if (pendingMessages.size < 500) {
+      pendingMessages.set(aliases[0], message);
+    }
+
+    console.log(
+      'Message queued: contact synchronization is not complete.'
+    );
+
+    return;
+  }
+
+  // Never message saved contacts.
+  if (aliases.some(id => savedContacts.has(id))) {
+    console.log('Skipped saved contact:', aliases[0]);
+    return;
+  }
+
+  // Never send twice.
+  if (aliases.some(id => seenSenders.has(id))) {
+    return;
+  }
+
+  // Prevent simultaneous duplicate messages.
+  if (aliases.some(id => messagesInProgress.has(id))) {
+    return;
+  }
+
+  for (const id of aliases) {
+    messagesInProgress.add(id);
+  }
+
+  // Record before sending.
+  for (const id of aliases) {
+    seenSenders.add(id);
+  }
+
+  try {
+    await persistState();
+
+    await sock.sendMessage(chatId, {
+      text: LOVE_EMOJI
+    });
+
+    console.log(
+      '❤️ Welcome message sent to:',
+      aliases[0]
+    );
+
+  } catch (error) {
+    for (const id of aliases) {
+      seenSenders.delete(id);
+    }
+
+    await persistState();
+
+    console.error(
+      'Welcome message failed:',
+      error.message
+    );
+
+  } finally {
+    for (const id of aliases) {
+      messagesInProgress.delete(id);
+    }
+  }
+}
+
+// -----------------------------------------
+// PROCESS QUEUED MESSAGES
+// -----------------------------------------
+
+async function processPendingMessages() {
+  if (!contactsSyncComplete) return;
+
+  const messages = [...pendingMessages.values()];
+
+  pendingMessages.clear();
+
+  console.log(
+    `Processing ${messages.length} queued messages...`
+  );
+
+  for (const message of messages) {
+    await handleIncomingMessage(message);
+  }
+}
+
+// -----------------------------------------
+// CONNECT TO WHATSAPP
+// -----------------------------------------
+
+async function connectToWhatsApp(state, saveCreds) {
+
+  const currentSock = makeWASocket({
+    auth: state,
+
+    logger: pino({
+      level: 'info'
+    }),
+
+    printQRInTerminal: false,
+
+    // Recommended desktop identity for full history sync.
+    browser: Browsers.ubuntu('Chrome'),
+
+    // Request contacts and previous chat history.
+    syncFullHistory: true,
+
+    // Keep phone notifications enabled.
+    markOnlineOnConnect: false
+  });
+
+  sock = currentSock;
+
+  // Save authentication updates.
+  currentSock.ev.on('creds.update', saveCreds);
+
+  // ---------------------------------------
+  // HISTORY AND CONTACT SYNCHRONIZATION
+  // ---------------------------------------
+
+  currentSock.ev.on(
+    'messaging-history.set',
+    async ({
+      contacts = [],
+      lidPnMappings = [],
+      isLatest,
+      progress,
+      syncType
+    }) => {
+
+      if (sock !== currentSock) return;
+
+      console.log('\n========== CONTACT SYNC ==========');
+
+      console.log('Contacts received:', contacts.length);
+      console.log('LID mappings received:', lidPnMappings.length);
+      console.log('Sync progress:', progress);
+      console.log('Sync type:', syncType);
+      console.log('Is latest batch:', isLatest);
+
+      // Save LID mappings first.
+      for (const mapping of lidPnMappings) {
+        addLidMapping(mapping);
+      }
+
+      let added = 0;
+
+      for (const contact of contacts) {
+        if (addSavedContact(contact)) {
+          added++;
+        }
+      }
+
+      console.log('New contacts added:', added);
+      console.log('Total saved contacts:', savedContacts.size);
+
+      // Only mark synchronization complete
+      // after Baileys reports the final batch.
+      if (isLatest === true) {
+
+        if (savedContacts.size > 0) {
+
+          contactsSyncComplete = true;
+
+          await persistState();
+
+          console.log('\nCONTACT SYNCHRONIZATION COMPLETE!');
+          console.log(
+            `Total protected contacts: ${savedContacts.size}`
+          );
+
+          console.log('Welcome bot is now active.');
+
+          await processPendingMessages();
+
+        } else {
+
+          contactsSyncComplete = false;
+
+          await persistState();
+
+          console.error(
+            'No contacts received. Automatic messaging remains disabled.'
+          );
+        }
+
+      } else {
+        await persistState();
+      }
+
+      console.log('==================================\n');
+    }
+  );
+
+  // ---------------------------------------
+  // NEW CONTACTS
+  // ---------------------------------------
+
+  currentSock.ev.on(
+    'contacts.upsert',
+    async (contacts) => {
+
+      if (sock !== currentSock) return;
+
+      let added = 0;
+
+      for (const contact of contacts) {
+        if (addSavedContact(contact)) {
+          added++;
+        }
+      }
+
+      if (added > 0) {
+        await persistState();
+
+        console.log(
+          `${added} additional saved contacts received.`
+        );
+      }
+    }
+  );
+
+  // ---------------------------------------
+  // UPDATED CONTACTS
+  // ---------------------------------------
+
+  currentSock.ev.on(
+    'contacts.update',
+    async (contacts) => {
+
+      if (sock !== currentSock) return;
+
+      let added = 0;
+
+      for (const contact of contacts) {
+        if (addSavedContact(contact)) {
+          added++;
+        }
+      }
+
+      if (added > 0) {
+        await persistState();
+
+        console.log(
+          `${added} contacts updated and saved.`
+        );
+      }
+    }
+  );
+
+  // ---------------------------------------
+  // CONNECTION MANAGEMENT
+  // ---------------------------------------
+
+  currentSock.ev.on(
+    'connection.update',
+    async ({
+      connection,
+      lastDisconnect,
+      qr
+    }) => {
+
+      if (sock !== currentSock) return;
+
+      // Display QR code.
+      if (qr) {
+        console.log(
+          '\nScan this QR code using WhatsApp > Linked devices:\n'
+        );
+
+        qrcode.generate(qr, {
+          small: true
+        });
+      }
+
+      // Successful connection.
+      if (connection === 'open') {
+
+        reconnectAttempts = 0;
+
+        console.log('\n================================');
+        console.log('WHATSAPP CONNECTED SUCCESSFULLY!');
+        console.log('================================');
+
+        if (contactsSyncComplete) {
+
+          console.log('Contact synchronization: COMPLETE');
+          console.log('Welcome bot: ACTIVE');
+          console.log('Welcome message:', LOVE_EMOJI);
+
+        } else {
+
+          console.log('Contact synchronization: PENDING');
+
+          console.log(
+            'No welcome messages will be sent until synchronization completes.'
+          );
+        }
+      }
+
+      if (connection !== 'close') return;
+
+      const error = lastDisconnect?.error;
+
+      const statusCode = error?.output?.statusCode;
+
+      console.error('\nWhatsApp connection closed.');
+
+      console.error('Disconnect details:', {
+        statusCode,
+        message: error?.message,
+        wsCode: error?.data?.wsCode,
+        wsReason: error?.data?.wsReason
+      });
+
+      // Do not reconnect if logged out.
+      if (statusCode === DisconnectReason.loggedOut) {
+
+        console.error(
+          'Session logged out. A fresh QR login is required.'
+        );
+
+        return;
+      }
+
+      // Stop on permanent authentication errors.
+      if (
+        statusCode === DisconnectReason.connectionReplaced ||
+        statusCode === DisconnectReason.forbidden ||
+        statusCode === DisconnectReason.multideviceMismatch
+      ) {
+
+        console.error(
+          'Connection stopped. Check linked devices and account status.'
+        );
+
+        return;
+      }
+
+      // Prevent multiple reconnect timers.
+      if (reconnectTimer) return;
+
+      reconnectAttempts++;
+
+      const delay =
+        statusCode === DisconnectReason.restartRequired
+          ? 1000
+          : Math.min(
+              30000,
+              2000 * (
+                2 ** Math.min(
+                  reconnectAttempts - 1,
+                  4
+                )
+              )
+            );
+
+      console.log(
+        `Reconnecting in ${delay / 1000} seconds...`
+      );
+
+      reconnectTimer = setTimeout(async () => {
+
+        reconnectTimer = null;
+
+        try {
+
+          await connectToWhatsApp(
+            state,
+            saveCreds
+          );
+
+        } catch (reconnectError) {
+
+          console.error(
+            'Reconnect failed:',
+            reconnectError
+          );
+        }
+
+      }, delay);
+    }
+  );
+
+  // ---------------------------------------
+  // INCOMING MESSAGES
+  // ---------------------------------------
+
+  currentSock.ev.on(
+    'messages.upsert',
+    async ({ messages, type }) => {
+
+      if (sock !== currentSock) return;
+
+      if (type !== 'notify') return;
+
+      for (const message of messages) {
+
+        await handleIncomingMessage(message);
+
+      }
+    }
+  );
+}
+
+// -----------------------------------------
+// START APPLICATION
+// -----------------------------------------
+
+async function main() {
+
+  await loadData();
+
+  const {
+    state,
+    saveCreds
+  } = await useMultiFileAuthState(AUTH_FOLDER);
+
+  await connectToWhatsApp(
+    state,
+    saveCreds
+  );
+}
+
+main().catch(error => {
+
+  console.error(
+    'Application failed:',
+    error
+  );
+
+  process.exitCode = 1;
+
+});
